@@ -231,6 +231,13 @@ jobs:
           ./scripts/config --file out/.config --keep-case \
             -e DEBUG_INFO -e DEBUG_INFO_DWARF5 -d DEBUG_INFO_REDUCED -d DEBUG_INFO_SPLIT
 
+          # The device uses per-task (sysreg) stack protection; this clang can't emit
+          # that, so it would import a global __stack_chk_guard the kernel doesn't
+          # export. Disable the canary for these modules (codegen-only: no effect on
+          # symbol CRCs, module_layout, or vermagic).
+          ./scripts/config --file out/.config --keep-case -d STACKPROTECTOR -d STACKPROTECTOR_STRONG -d STACKPROTECTOR_PER_TASK
+          echo 'stackprotector after disable:'; grep -E 'CONFIG_STACKPROTECTOR' out/.config || true
+
           # 4) trim every OTHER module (=m) to keep the build small/fast. Core (=y)
           #    symbols are untouched, so core CRCs are unaffected.
           for s in $(grep -oE '^CONFIG_[A-Za-z0-9_]+=m' out/.config | sed 's/=m$//; s/^CONFIG_//'); do
