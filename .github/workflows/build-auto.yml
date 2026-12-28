@@ -202,43 +202,53 @@ jobs:
           export PATH=$GITHUB_WORKSPACE/clang/bin:$PATH
 
           # --- Build against the TARGET DEVICE's own running-kernel config ---
-          # (Nothing Phone 2 / Pong, from /proc/config.gz) so that core struct
-          # layouts (sk_buff, device, wiphy, ieee80211_hw ...) are identical to the
-          # device. With CONFIG_MODVERSIONS that makes the symbol CRCs match, which
-          # is what lets the modules load (CONFIG_MODULE_FORCE_LOAD is off there).
+          # (Nothing Phone 2 / Pong, from /proc/config.gz) so core struct layouts
+          # match the device and MODVERSIONS symbol CRCs line up (loads need this;
+          # CONFIG_MODULE_FORCE_LOAD is off on the device).
           mkdir -p out
           cp "$GITHUB_WORKSPACE/device/pong.config" out/.config
 
-          # Turn the mt76x2u in-tree stack (+ mac80211/cfg80211) on in that config.
+          # 1) normalise the vendor config against THIS (ACK) source: drops vendor-only
+          #    symbols and fixes type mismatches (e.g. INTERCONNECT_QCOM) BEFORE we add to it.
+          make LLVM=1 LLVM_IAS=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out olddefconfig
+
+          # 2) turn on the mt76x2u stack (+ mac80211/cfg80211).
           ./scripts/config --file out/.config \
-            -e WLAN -e USB \
+            -e WLAN -e WIRELESS -e USB -e USB_SUPPORT -e NETDEVICES \
             -m CFG80211 -m MAC80211 \
             -e WLAN_VENDOR_MEDIATEK \
             -m MT76_CORE -m MT76_USB \
             -m MT76x02_LIB -m MT76x02_USB \
             -m MT76x2_COMMON -m MT76x2U
 
-          # LTO granularity does not affect symbol CRCs, so thin/none are allowed
-          # (full LTO vmlinux is very slow). CFI stays on, inherited from the config.
+          # 3) build-speed knobs (CRC-neutral); CFI stays on from the device config.
           case "$LTO" in
             thin) ./scripts/config --file out/.config -d LTO_CLANG_FULL -e LTO_CLANG_THIN ;;
             none) ./scripts/config --file out/.config -d LTO_CLANG_FULL -d LTO_CLANG_THIN -e LTO_NONE ;;
             *)    : ;;
           esac
-          if [ "$BTF" != "y" ]; then
-            ./scripts/config --file out/.config -d DEBUG_INFO_BTF
-          fi
-
-          # gendwarfksyms needs full (non-split, non-reduced) DWARF to emit CRCs.
+          [ "$BTF" = "y" ] || ./scripts/config --file out/.config -d DEBUG_INFO_BTF
           ./scripts/config --file out/.config \
-            -e DEBUG_INFO -e DEBUG_INFO_DWARF5 \
-            -d DEBUG_INFO_REDUCED -d DEBUG_INFO_SPLIT
+            -e DEBUG_INFO -e DEBUG_INFO_DWARF5 -d DEBUG_INFO_REDUCED -d DEBUG_INFO_SPLIT
 
-          # olddefconfig on the ACK tree drops vendor-only symbols not in this source
-          # and fills defaults for anything new.
+          # 4) trim every OTHER module (=m) to keep the build small/fast. Core (=y)
+          #    symbols are untouched, so core CRCs are unaffected.
+          for s in $(grep -oE '^CONFIG_[A-Za-z0-9_]+=m' out/.config | sed 's/=m$//; s/^CONFIG_//'); do
+            case "$s" in
+              CFG80211|MAC80211|MT76_CORE|MT76_USB|MT76x02_LIB|MT76x02_USB|MT76x2_COMMON|MT76x2U) : ;;
+              *) ./scripts/config --file out/.config -d "$s" ;;
+            esac
+          done
+
+          echo "=== PRE-olddefconfig ==="; grep -E 'CONFIG_(WLAN_VENDOR_MEDIATEK|MT76x2U)=' out/.config || echo "(not set)"
           make LLVM=1 LLVM_IAS=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out olddefconfig
           echo "--- result ---"
-          grep -E "CONFIG_(CFG80211=|MAC80211=|MT76|DEBUG_INFO=|LTO_CLANG|STACKPROTECTOR|CFI_CLANG|SHADOW_CALL)" out/.config || true
+          grep -E "CONFIG_(CFG80211=|MAC80211=|MT76_CORE|MT76_USB|MT76x02_LIB|MT76x02_USB|MT76x2_COMMON|MT76x2U|WLAN_VENDOR_MEDIATEK|USB=|DEBUG_INFO=|LTO_CLANG|STACKPROTECTOR|CFI_CLANG|SHADOW_CALL)" out/.config || true
+          if ! grep -q '^CONFIG_MT76x2U=m' out/.config; then
+            echo "::error::MT76x2U did not stick after olddefconfig"
+            grep -E 'CONFIG_(MAC80211|USB|WLAN|WIRELESS|NETDEVICES|CFG80211)=' out/.config
+            exit 1
+          fi
 
       - name: Prepare kernel for external modules
         working-directory: ks
@@ -260,12 +270,16 @@ jobs:
         working-directory: ks
         run: |
           export PATH=$GITHUB_WORKSPACE/clang/bin:$PATH
-          MK="LLVM=1 LLVM_IAS=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out -j$(nproc)"
-          # vmlinux first: writes the device-matched core symbol CRCs into Module.symvers
-          make $MK vmlinux
-          # then ONLY the wireless module dirs (cfg80211, mac80211, the mt76 stack)
-          make $MK net/wireless/ net/mac80211/ drivers/net/wireless/mediatek/mt76/
-          echo '=== built .ko ==='; find out -name '*.ko' | sort
+          # 'all' target builds vmlinux (=> device-matched core CRCs in Module.symvers)
+          # AND links every =m module to a real .ko (a dir/ target only compiles .o).
+          # -k keeps going so a stray non-wifi module can't abort the wifi .ko.
+          make LLVM=1 LLVM_IAS=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out -k -j$(nproc) || echo "::warning::make returned non-zero; verifying wifi modules anyway"
+          echo "=== built .ko ==="; find out -name '*.ko' | sort
+          miss=0
+          for k in mt76.ko mt76x2u.ko mac80211.ko cfg80211.ko; do
+            find out -name "$k" | grep -q . || { echo "MISSING $k"; miss=1; }
+          done
+          [ "$miss" = 0 ] || { echo "::error::required wifi modules were not built"; exit 1; }
 
       - name: Build out-of-tree Realtek driver
         if: ${{ github.event.inputs.driver == 'rtl88xxau_oot' }}
