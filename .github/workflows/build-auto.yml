@@ -201,85 +201,44 @@ jobs:
         run: |
           export PATH=$GITHUB_WORKSPACE/clang/bin:$PATH
 
-          # Base symbols every path needs
-          {
-            echo "CONFIG_WLAN=y"
-            echo "CONFIG_CFG80211=m"
-            echo "CONFIG_USB=y"
-          } >> arch/arm64/configs/gki_defconfig
+          # --- Build against the TARGET DEVICE's own running-kernel config ---
+          # (Nothing Phone 2 / Pong, from /proc/config.gz) so that core struct
+          # layouts (sk_buff, device, wiphy, ieee80211_hw ...) are identical to the
+          # device. With CONFIG_MODVERSIONS that makes the symbol CRCs match, which
+          # is what lets the modules load (CONFIG_MODULE_FORCE_LOAD is off there).
+          mkdir -p out
+          cp "$GITHUB_WORKSPACE/device/pong.config" out/.config
 
-          # mac80211 is needed by every driver EXCEPT the Realtek out-of-tree one,
-          # which ships its own stack. Add it unless that path is chosen.
-          if [ "$DRIVER" != "rtl88xxau_oot" ]; then
-            echo "CONFIG_MAC80211=m" >> arch/arm64/configs/gki_defconfig
-          fi
+          # Turn the mt76x2u in-tree stack (+ mac80211/cfg80211) on in that config.
+          ./scripts/config --file out/.config \
+            -e WLAN -e USB \
+            -m CFG80211 -m MAC80211 \
+            -e WLAN_VENDOR_MEDIATEK \
+            -m MT76_CORE -m MT76_USB \
+            -m MT76x02_LIB -m MT76x02_USB \
+            -m MT76x2_COMMON -m MT76x2U
 
-          # Driver-specific in-tree symbols
-          case "$DRIVER" in
-            mt76x2u)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_MEDIATEK=y \
-                CONFIG_MT76_CORE=m CONFIG_MT76_USB=m \
-                CONFIG_MT76x02_LIB=m CONFIG_MT76x02_USB=m \
-                CONFIG_MT76x2_COMMON=m CONFIG_MT76x2U=m >> arch/arm64/configs/gki_defconfig ;;
-            mt76x0u)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_MEDIATEK=y \
-                CONFIG_MT76_CORE=m CONFIG_MT76_USB=m \
-                CONFIG_MT76x02_LIB=m CONFIG_MT76x02_USB=m \
-                CONFIG_MT76x0_COMMON=m CONFIG_MT76x0U=m >> arch/arm64/configs/gki_defconfig ;;
-            mt7601u)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_MEDIATEK=y \
-                CONFIG_MT7601U=m >> arch/arm64/configs/gki_defconfig ;;
-            rt2800usb)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_RALINK=y \
-                CONFIG_RT2X00=m CONFIG_RT2X00_LIB_USB=m \
-                CONFIG_RT2800USB=m \
-                CONFIG_RT2800USB_RT33XX=y CONFIG_RT2800USB_RT35XX=y \
-                CONFIG_RT2800USB_RT3573=y CONFIG_RT2800USB_RT53XX=y \
-                CONFIG_RT2800USB_RT55XX=y CONFIG_RT2800USB_UNKNOWN=y >> arch/arm64/configs/gki_defconfig ;;
-            ath9k_htc)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_ATH=y \
-                CONFIG_ATH9K_HW=m CONFIG_ATH9K_COMMON=m CONFIG_ATH9K_HTC=m >> arch/arm64/configs/gki_defconfig ;;
-            rtl8xxxu)
-              # in-tree Realtek USB (RTL8188/8192 CU/EU/RU etc.)
-              printf '%s\n' \
-                CONFIG_WLAN_VENDOR_REALTEK=y \
-                CONFIG_RTL8XXXU=m CONFIG_RTL8XXXU_UNTESTED=y >> arch/arm64/configs/gki_defconfig ;;
-            rtl88xxau_oot)
-              # out-of-tree (RTL8812AU/8814AU/8821AU) - built in a later step.
-              # Only mac80211/cfg80211 base is needed here; driver brings the rest.
-              echo "CONFIG_MAC80211=m" >> arch/arm64/configs/gki_defconfig ;;
-            *)
-              echo "::error::Unknown driver $DRIVER"; exit 1 ;;
-          esac
-
-          make LLVM=1 LLVM_IAS=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out gki_defconfig
-
-          if [ "$BTF" != "y" ]; then
-            ./scripts/config --file out/.config -d DEBUG_INFO_BTF
-          fi
+          # LTO granularity does not affect symbol CRCs, so thin/none are allowed
+          # (full LTO vmlinux is very slow). CFI stays on, inherited from the config.
           case "$LTO" in
             thin) ./scripts/config --file out/.config -d LTO_CLANG_FULL -e LTO_CLANG_THIN ;;
             none) ./scripts/config --file out/.config -d LTO_CLANG_FULL -d LTO_CLANG_THIN -e LTO_NONE ;;
             *)    : ;;
           esac
+          if [ "$BTF" != "y" ]; then
+            ./scripts/config --file out/.config -d DEBUG_INFO_BTF
+          fi
 
-          # This tree versions symbols with gendwarfksyms, which reads DWARF.
-          # Without full debug info the build stops with:
-          #   error: gendwarfksyms: process_module: dwarf_get_units failed:
-          #   no debugging information?
-          # gendwarfksyms does not support reduced or split DWARF either.
+          # gendwarfksyms needs full (non-split, non-reduced) DWARF to emit CRCs.
           ./scripts/config --file out/.config \
             -e DEBUG_INFO -e DEBUG_INFO_DWARF5 \
             -d DEBUG_INFO_REDUCED -d DEBUG_INFO_SPLIT
 
+          # olddefconfig on the ACK tree drops vendor-only symbols not in this source
+          # and fills defaults for anything new.
           make LLVM=1 LLVM_IAS=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out olddefconfig
           echo "--- result ---"
-          grep -E "CONFIG_(CFG80211=|MAC80211=|MT76|RT2X00|RT2800|ATH9K|RTL8XXXU|DEBUG_INFO|GENDWARFKSYMS|GENKSYMS|LTO_CLANG)" out/.config || true
+          grep -E "CONFIG_(CFG80211=|MAC80211=|MT76|DEBUG_INFO=|LTO_CLANG|STACKPROTECTOR|CFI_CLANG|SHADOW_CALL)" out/.config || true
 
       - name: Prepare kernel for external modules
         working-directory: ks
@@ -301,7 +260,12 @@ jobs:
         working-directory: ks
         run: |
           export PATH=$GITHUB_WORKSPACE/clang/bin:$PATH
-          make LLVM=1 LLVM_IAS=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out -j$(nproc)
+          MK="LLVM=1 LLVM_IAS=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out -j$(nproc)"
+          # vmlinux first: writes the device-matched core symbol CRCs into Module.symvers
+          make $MK vmlinux
+          # then ONLY the wireless module dirs (cfg80211, mac80211, the mt76 stack)
+          make $MK net/wireless/ net/mac80211/ drivers/net/wireless/mediatek/mt76/
+          echo '=== built .ko ==='; find out -name '*.ko' | sort
 
       - name: Build out-of-tree Realtek driver
         if: ${{ github.event.inputs.driver == 'rtl88xxau_oot' }}
