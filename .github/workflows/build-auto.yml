@@ -231,13 +231,6 @@ jobs:
           ./scripts/config --file out/.config --keep-case \
             -e DEBUG_INFO -e DEBUG_INFO_DWARF5 -d DEBUG_INFO_REDUCED -d DEBUG_INFO_SPLIT
 
-          # The device uses per-task (sysreg) stack protection; this clang can't emit
-          # that, so it would import a global __stack_chk_guard the kernel doesn't
-          # export. Disable the canary for these modules (codegen-only: no effect on
-          # symbol CRCs, module_layout, or vermagic).
-          ./scripts/config --file out/.config --keep-case -d STACKPROTECTOR -d STACKPROTECTOR_STRONG -d STACKPROTECTOR_PER_TASK
-          echo 'stackprotector after disable:'; grep -E 'CONFIG_STACKPROTECTOR' out/.config || true
-
           # 4) trim every OTHER module (=m) to keep the build small/fast. Core (=y)
           #    symbols are untouched, so core CRCs are unaffected.
           for s in $(grep -oE '^CONFIG_[A-Za-z0-9_]+=m' out/.config | sed 's/=m$//; s/^CONFIG_//'); do
@@ -251,6 +244,11 @@ jobs:
           make LLVM=1 LLVM_IAS=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out olddefconfig
           echo "--- result ---"
           grep -E "CONFIG_(CFG80211=|MAC80211=|MT76_CORE|MT76_USB|MT76x02_LIB|MT76x02_USB|MT76x2_COMMON|MT76x2U|WLAN_VENDOR_MEDIATEK|USB=|DEBUG_INFO=|LTO_CLANG|STACKPROTECTOR|CFI_CLANG|SHADOW_CALL)" out/.config || true
+          if ! grep -q '^CONFIG_STACKPROTECTOR_PER_TASK=y' out/.config; then
+            echo "::error::per-task (sysreg) SSP not enabled; this clang would import an unexported __stack_chk_guard"
+            grep -E 'CONFIG_(STACKPROTECTOR|CC_HAVE_STACKPROTECTOR)' out/.config || true
+            exit 1
+          fi
           if ! grep -q '^CONFIG_MT76x2U=m' out/.config; then
             echo "::error::MT76x2U did not stick after olddefconfig"
             grep -E 'CONFIG_(MAC80211|USB|WLAN|WIRELESS|NETDEVICES|CFG80211)=' out/.config
