@@ -213,7 +213,7 @@ jobs:
           make LLVM=1 LLVM_IAS=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out olddefconfig
 
           # 2) turn on the mt76x2u stack (+ mac80211/cfg80211).
-          ./scripts/config --file out/.config \
+          ./scripts/config --file out/.config --keep-case \
             -e WLAN -e WIRELESS -e USB -e USB_SUPPORT -e NETDEVICES \
             -m CFG80211 -m MAC80211 \
             -e WLAN_VENDOR_MEDIATEK \
@@ -223,12 +223,12 @@ jobs:
 
           # 3) build-speed knobs (CRC-neutral); CFI stays on from the device config.
           case "$LTO" in
-            thin) ./scripts/config --file out/.config -d LTO_CLANG_FULL -e LTO_CLANG_THIN ;;
-            none) ./scripts/config --file out/.config -d LTO_CLANG_FULL -d LTO_CLANG_THIN -e LTO_NONE ;;
+            thin) ./scripts/config --file out/.config --keep-case -d LTO_CLANG_FULL -e LTO_CLANG_THIN ;;
+            none) ./scripts/config --file out/.config --keep-case -d LTO_CLANG_FULL -d LTO_CLANG_THIN -e LTO_NONE ;;
             *)    : ;;
           esac
-          [ "$BTF" = "y" ] || ./scripts/config --file out/.config -d DEBUG_INFO_BTF
-          ./scripts/config --file out/.config \
+          [ "$BTF" = "y" ] || ./scripts/config --file out/.config --keep-case -d DEBUG_INFO_BTF
+          ./scripts/config --file out/.config --keep-case \
             -e DEBUG_INFO -e DEBUG_INFO_DWARF5 -d DEBUG_INFO_REDUCED -d DEBUG_INFO_SPLIT
 
           # 4) trim every OTHER module (=m) to keep the build small/fast. Core (=y)
@@ -236,7 +236,7 @@ jobs:
           for s in $(grep -oE '^CONFIG_[A-Za-z0-9_]+=m' out/.config | sed 's/=m$//; s/^CONFIG_//'); do
             case "$s" in
               CFG80211|MAC80211|MT76_CORE|MT76_USB|MT76x02_LIB|MT76x02_USB|MT76x2_COMMON|MT76x2U) : ;;
-              *) ./scripts/config --file out/.config -d "$s" ;;
+              *) ./scripts/config --file out/.config --keep-case -d "$s" ;;
             esac
           done
 
